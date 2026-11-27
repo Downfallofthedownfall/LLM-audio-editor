@@ -712,7 +712,11 @@ REVIEW_RULES = (
     "either. "
     "A word marked OFF ([=like this=] in the header) belongs to a whole line that was cut on purpose, because the "
     "speaker was off-script (talking to themselves, a remark about the recording) or said the same thing again later. "
-    "Those cuts are final: never list them.\n\n"
+    "Those cuts are final: never list them. "
+    "A word marked CHECK ([?like this?] in the header) is in a passage that was kept on purpose for the human editor "
+    "to decide on: it may be an earlier take of something the speaker says again later, or an off-script remark. "
+    "That decision is the editor's: never list CHECK words, and do not delete a later version of what they say "
+    "because of them.\n\n"
     "Read the text the way a listener will hear it, with the deleted words gone, and look for two kinds of error:\n"
     "RESTORE — a word was wrongly deleted:\n"
     "  * Without it the remaining text loses information or is no longer grammatical.\n"
@@ -752,7 +756,9 @@ REVIEW_RULES_ZH = (
     "标了 LEFTOVER 的词（标题行里写成 [~这样~]）是在剪切处听到、但不在计划里的声音："
     "它通常是被删词漏进来的残音，所以正在被修掉，同样听不到。"
     "标了 OFF 的词（标题行里写成 [=这样=]）属于被整行剪掉的内容：说话人在说画外话（自言自语、关于录制本身的话），"
-    "或者后面又把同样的内容说了一遍。这些删除是有意的、已经定下来的，不要列出。\n\n"
+    "或者后面又把同样的内容说了一遍。这些删除是有意的、已经定下来的，不要列出。"
+    "标了 CHECK 的词（标题行里写成 [?这样?]）属于特意留给剪辑者决定的片段：可能是后面又说了一遍的前一版，也可能是画外话。"
+    "这由剪辑者决定：不要列出 CHECK 的词，也不要因为它们去删后面说同样内容的那一版。\n\n"
     "请按听众听到的内容阅读（被删的词已经不存在），查找两类错误：\n"
     "RESTORE（恢复）——词被误删：\n"
     "  * 删掉后，剩下的内容丢失了信息，或者句子不通。\n"
@@ -951,14 +957,15 @@ def _win_lines(words: List[Dict], a: int, b: int, sep: str = " ", proposed: Set[
     proposed 是复核时已经删除的词：标题行里标成 [-这样-]，词行里标 DEL。其中听成片时在剪切处多听到的声音
     （cut 为 "leak"）标成 [~这样~] 和 LEFTOVER：它们多半是被删词的残音，但也可能是第一次转写漏掉的词，要让 LLM 看得出区别。
     按句判定整行剪掉的词（cut 为 _TAKE_CUTS 之一）标成 [=这样=] 和 OFF：它们不是口误，复核不能恢复，也要看得出区别。
+    按句判定留给人决定的词（保留，带 flag）标成 [?这样?] 和 CHECK：复核不能删它们，也不能因为它们去删后面那一版。
     """
     def _flag(i: int) -> Optional[str]:
         if i not in proposed:
-            return None
+            return "CHECK" if words[i].get("flag") else None
         cut = words[i].get("cut")
         return "LEFTOVER" if cut == "leak" else "OFF" if cut in _TAKE_CUTS else "DEL"
 
-    marks = {"DEL": "[-%s-]", "LEFTOVER": "[~%s~]", "OFF": "[=%s=]", None: None}
+    marks = {"DEL": "[-%s-]", "LEFTOVER": "[~%s~]", "OFF": "[=%s=]", "CHECK": "[?%s?]", None: None}
     lines = []
     for bi, idxs in enumerate(_utterances(words, a, b), 1):
         text = _marked_text(words, idxs, sep, lambda i: marks[_flag(i)])
@@ -1346,6 +1353,7 @@ def llm_review_cuts(words: List[Dict], llm: _LLMClient, proposed: Set[int], lock
     所有窗口都读同一份快照，只改自己判定范围内的词，所以和第一轮一样可以乱序执行。
     窗口边界和第一轮错开半窗，第一轮窗口边界附近的词落在复核窗口的中间。
     locked（规则删除的语气词）不能恢复。失败的窗口保持原来的判定。
+    按句判定留给人决定的词（带 flag）不能补删：前一版留哪一遍是剪辑者的取舍，复核的规则却是「重说的只留最后一版」。
     """
     rules, system_prompt = _review_prompts(language)
     proposed = frozenset(proposed)
@@ -1360,7 +1368,7 @@ def llm_review_cuts(words: List[Dict], llm: _LLMClient, proposed: Set[int], lock
         def _parse(content: str) -> Tuple[Set[int], Set[int]]:
             restore, delete = _parse_review(content)
             restore &= restorable
-            delete = {i for i in delete if a <= i < b and i not in proposed}
+            delete = {i for i in delete if a <= i < b and i not in proposed and not words[i].get("flag")}
             # 只看这次回复自己补删了多少，和还留着的词比：之前各轮已经删掉的不算在它头上，
             # 否则重说很多的段落（已删词本来就超过上限）无论回复什么都会被判成失败
             _check_delete_ratio(len(delete), b - a - sum(1 for i in proposed if a <= i < b))
@@ -1392,8 +1400,10 @@ _LINE_PAUSE_NOTE_SEC = 2.0   # 行前的沉默不短于这么久，才在提示�
 # 窗口比逐词判定大：一行只占提示词的一行，而整段重说可能隔着好几句话
 _TAKE_WINDOW_WORDS, _TAKE_CONTEXT_WORDS = 600, 300
 TAKE_READINGS = 2            # 每一行读几遍（各遍的窗口边界互相错开）。每一遍都认定该剪才剪，否则只做标记
-# 认定的行怎么处理：只剪画外话、前一版做标记（默认）/ 两类都剪 / 都只做标记 / 不做按句判定。见 _apply_take_mode
-TAKE_MODES = ("cut", "cut_takes", "mark", "off")
+# 认定的行怎么处理：只剪画外话、前一版做标记（默认）/ 两类都剪 / 都只做标记 / 不做按句判定。见 _apply_take_mode。
+# 以前的 "cut" 是两类都剪，现在的默认换了名字，旧的 "cut" 会被拒绝，不会悄悄变成另一种剪法
+TAKE_MODES = ("cut_off", "cut_both", "mark", "off")
+TAKE_MODE_DEFAULT = "cut_off"
 # 各遍都认定该剪、只是因为 take_mode 才留下的行，flag 的值加上这个前缀，和只有一遍认定的区别开
 _SURE = "sure_"
 
@@ -1545,7 +1555,9 @@ def llm_judge_lines(words: List[Dict], del_set: Set[int], llm, progress=None, la
     flag: Dict[int, str] = {}
     for n in sorted(set().union(maybe, *sure)):
         whys = ["off" if reading[n] is None else "retake" for reading in sure if n in reading]
-        why = "unsure" if not whys else "off" if "off" in whys else "retake"
+        # 只有说到它的每一遍都说是画外话，才记成画外话。一遍说画外话、一遍说前一版的，记成前一版：
+        # 默认设置只剪画外话，前一版留给人决定，有一遍认为它是前一版就不该当画外话剪掉
+        why = "unsure" if not whys else "off" if all(w == "off" for w in whys) else "retake"
         target = cut if n in cut_lines else flag
         target.update(dict.fromkeys(lines[n], why))
         _dbg("line check %s [%s] L%d @%s: %s" % ("cut" if n in cut_lines else "flag", why, n,
@@ -1560,13 +1572,13 @@ def llm_judge_lines(words: List[Dict], del_set: Set[int], llm, progress=None, la
 def _apply_take_mode(cut: Dict[int, str], flag: Dict[int, str], mode: str) -> Tuple[Dict[int, str], Dict[int, str]]:
     """按 take_mode 决定各遍都认定的行（cut）哪些真的剪掉，返回 (要剪的词, 只做标记的词)。
 
-    默认的 "cut" 只剪画外话，前一版只做标记。依据是一次实测（85 分钟口播，按句判定由 Claude Opus 5.5 作答，
+    默认的 "cut_off" 只剪画外话，前一版只做标记。依据是一次实测（85 分钟口播，按句判定由 Claude Opus 5.5 作答，
     对照人工修正过的工程）：画外话剪了 77 行，没有一行是人工保留的；前一版剪了 33 行，其中约四分之一的词人工保留了
     （说话人确实说了两遍，剪辑者两遍都留下了）。前一版留哪一遍是取舍，不是对错，而且比 Opus 弱的模型只会判得更差，
-    所以交给人决定。"cut_takes" 连前一版一起剪，"mark" 两类都不剪。
+    所以交给人决定。"cut_both" 连前一版一起剪，"mark" 两类都不剪。
     因为这个设置才没剪的行，标记值加上 _SURE 前缀：它是各遍都认定的，比只有一遍认定的更值得先看。
     """
-    cut_whys = {"cut": ("off",), "cut_takes": _TAKE_CUTS, "mark": ()}[mode]
+    cut_whys = {"cut_off": ("off",), "cut_both": _TAKE_CUTS, "mark": ()}[mode]
     cuts = {i: why for i, why in cut.items() if why in cut_whys}
     marks = dict(flag)
     marks.update((i, _SURE + why) for i, why in cut.items() if why not in cut_whys)
@@ -1900,6 +1912,33 @@ def _cut_indices(tokens: List[Dict]) -> Set[int]:
     return {i for i, t in enumerate(tokens) if t.get("cut")}
 
 
+def _spread_flags(tokens: List[Dict]) -> None:
+    """复核加进来的保留词（只在成片里听到的 heard、复核恢复的 restored）没经过按句判定，所以没有 flag。
+    夹在同一个标记片段中间的，把前面那个词的 flag 给它（原地修改）。否则一个片段会被它拆成两个标记，
+    用户删掉标记的片段时，中间这个词还留在成片里。
+
+    只跨过被删的词和复核加进来的词：中间隔着按句判定剪掉的行、或者按句判定看过的普通保留词，就不是同一个片段。
+    把握不同（flag 带不带 _SURE 前缀）的两个片段也不连起来，和 _check_points 分组的方式一致。
+    """
+    prev: Optional[str] = None   # 上一个按句判定看过的保留词的 flag
+    pending: List[int] = []      # 之后遇到的、复核加进来的保留词
+    for i, t in enumerate(tokens):
+        cut = t.get("cut")
+        if cut in _TAKE_CUTS:
+            prev, pending = None, []
+            continue
+        if cut:
+            continue
+        flag = t.get("flag")
+        if not flag and (t.get("heard") or t.get("restored")):
+            pending.append(i)
+            continue
+        if flag and prev and pending and flag.startswith(_SURE) == prev.startswith(_SURE):
+            for k in pending:
+                tokens[k]["flag"] = prev
+        prev, pending = flag, []
+
+
 def _plan_edit(tokens: List[Dict], keep_gap: float, env: Optional[np.ndarray],
                total_dur: float) -> Tuple[List[Tuple[float, float]], _EditTimeline, Dict[int, int]]:
     """按当前的删除标记排出成片，返回 (保留块, 成片时间轴, {保留词下标: 它在成片的第几块})。"""
@@ -2227,6 +2266,7 @@ def review_edit(audio_path: str, tokens: List[Dict], llm: _LLMClient, *, whisper
         if not listened and n > 1:
             break
         _report(progress, p_heard, label + ": checking what was heard…")
+        _spread_flags(tokens)  # 听到的多余的词夹在标记片段中间时也标上，复核才不会删它
         restored, added, failures, windows = llm_review_cuts(
             tokens, llm, _cut_indices(tokens), {i for i, t in enumerate(tokens) if t.get("locked")},
             progress=progress, language=language, span=(p_heard, p1), label=label + ": LLM")
@@ -2234,6 +2274,7 @@ def review_edit(audio_path: str, tokens: List[Dict], llm: _LLMClient, *, whisper
             tokens[i].update(cut=None, restored=True)
         for i in added:
             tokens[i]["cut"] = "review"
+        _spread_flags(tokens)
         if failures:
             warnings.append("The LLM review failed for %d of %d windows in pass %d, so the cuts in these parts of the "
                             "source were not double-checked: %s. First error: %s"
@@ -2271,7 +2312,8 @@ def _check_points(tokens: List[Dict], language: str = "en") -> List[Dict]:
     """值得人工先看的地方，按时间排序：整行剪掉的（kind 为 "cut"）和留在成片里做了标记的（kind 为 "flag"）。
 
     每一项有 kind、why（给人看的原因）、start / end（素材秒）和 text。why 以问号结尾表示把握不大：
-    只有一遍认定，或者模型自己说拿不准。各遍都认定、只是按设置没剪的（flag 带 _SURE 前缀），why 不带问号。
+    只有一遍认定，或者模型自己说拿不准，或者各遍都说是前一版、但取代它的那一行被剪掉了（见 llm_judge_lines）。
+    各遍都认定、只是按设置没剪的（flag 带 _SURE 前缀），why 不带问号。
     相邻的同类行合成一项，把握不同的分开；中间夹着的其他被删词（口误、残音）不算间隔，也不进 text。
     做了标记的片段，start / end 取它和前后词之间的中点：Premiere 工程在这里把片段切开，
     用户删掉这一段之后，它前后的停顿各留下一半。
@@ -2316,18 +2358,21 @@ def _line_check_summary(points: List[Dict]) -> str:
     def _count(n: int) -> str:
         return "%d %s" % (n, "passage" if n == 1 else "passages")
 
+    def _kinds(ps: List[Dict]) -> str:
+        """这些片段里实际有哪几类：why 是 "off-script"、"earlier take" 或 "off-script and earlier take"。"""
+        off = any("off-script" in p["why"] for p in ps)
+        take = any("earlier take" in p["why"] for p in ps)
+        takes = "earlier takes of something said again later"
+        return "off-script remarks and " + takes if off and take else takes if take else "off-script remarks"
+
     cut = [p for p in points if p["kind"] == "cut"]
     sure = [p for p in points if p["kind"] == "flag" and not p["why"].endswith("?")]
     unsure = len(points) - len(cut) - len(sure)
-    takes = "earlier takes of something said again later"
     parts = []
     if cut:
-        parts.append("cut %s (%s)" % (_count(len(cut)), "off-script remarks" if all(p["why"] == "off-script" for p in cut)
-                                      else "off-script remarks and " + takes))
+        parts.append("cut %s (%s)" % (_count(len(cut)), _kinds(cut)))
     if sure:
-        parts.append("kept and marked %s that both readings would cut (%s)"
-                     % (_count(len(sure)), takes if all(p["why"] == "earlier take" for p in sure)
-                        else "off-script remarks and " + takes))
+        parts.append("kept and marked %s that both readings would cut (%s)" % (_count(len(sure)), _kinds(sure)))
     if unsure:
         parts.append("kept and marked %s it was less sure about" % _count(unsure))
     return ("Line check: %s. They are listed at the top of the cut list and marked in the Premiere sequence."
@@ -2367,8 +2412,8 @@ def write_cut_list(tokens: List[Dict], keep: List[Tuple[float, float]], path: st
             if note:
                 f.write(note + "\n")
         if points:
-            f.write("\nCheck first (%d places; a ? means only one of the two readings named it, or it was not sure):\n"
-                    % len(points))
+            f.write("\nCheck first (%d places; a ? means the line check is less sure: only one reading named it, the "
+                    "model said it was unsure, or the later version it named was cut):\n" % len(points))
             for p in points:
                 f.write("  %s  %s  %-34s %s\n" % (_timecode(timeline.to_edit(p["start"])), _timecode(p["start"]),
                                                   ("cut: " if p["kind"] == "cut" else "kept: ") + p["why"], p["text"]))
@@ -2407,10 +2452,10 @@ def dedup_audio(audio_path: str, out_wav: str, api_url: str, model: str, api_key
                 whisper_model: str = "large", language: str = "en", keep_gap: float = 0.8,
                 out_format: str = "auto", out_bitrate: str = "320k",
                 progress=None, api_mode: str = "auto", review_passes: int = REVIEW_PASSES,
-                take_mode: str = "cut", *, work_dir: str) -> Dict:
+                take_mode: str = TAKE_MODE_DEFAULT, *, work_dir: str) -> Dict:
     """去重：只保留有文字的段落(词所在区域)，再减去语气词和 LLM 判重标记的词；无文字(静音)自然被切掉。
     接着按句判定（llm_judge_lines）：找出整行的画外话和后面重说过的前一版。take_mode 决定认定的行怎么处理
-    （见 _apply_take_mode）："cut" 只剪画外话、前一版做标记，"cut_takes" 两类都剪，"mark" 都只做标记，"off" 跳过这一步。
+    （见 _apply_take_mode）："cut_off" 只剪画外话、前一版做标记，"cut_both" 两类都剪，"mark" 都只做标记，"off" 跳过这一步。
     然后听成片（review_edit）：把剪好的结果重新转写 review_passes 遍，修掉只有听才能发现的问题。
 
     返回结果里的 warnings 列出没有完全按要求完成的部分（如 LLM 窗口失败），需要展示给用户。
@@ -2560,9 +2605,9 @@ if __name__ == "__main__":
     ap.add_argument("--language", default="en")
     ap.add_argument("--whisper", default="large")
     ap.add_argument("--review-passes", type=int, choices=[1, 2, 3], default=REVIEW_PASSES)
-    ap.add_argument("--take-mode", choices=TAKE_MODES, default="cut",
-                    help="line check: cut off-script lines and mark earlier takes (cut), cut both (cut_takes), "
-                         "only mark both (mark), or skip it (off)")
+    ap.add_argument("--take-mode", choices=TAKE_MODES, default=TAKE_MODE_DEFAULT,
+                    help="line check: cut off-script lines and mark earlier takes (cut_off, the default), "
+                         "cut both (cut_both), only mark both (mark), or skip it (off)")
     a = ap.parse_args()
     # 输出容器跟随 --out 的扩展名，否则 AAC 源配 b.wav 会写出内容与扩展名不符的文件
     out_ext = os.path.splitext(a.out)[1].lower().lstrip(".")

@@ -105,7 +105,9 @@ audio/video ──ffmpeg──▶ 16 kHz mono ──CrisperWhisper (verbatim)─
   editor kept both. That is a matter of taste, so by default earlier takes are marked and not cut.
   These numbers are for Opus 5.5. A weaker model will find less and misjudge more, and the line
   check has not been measured with DeepSeek: `evaluate.py` measures it once you have corrected a
-  project (see below).
+  project (see below). They were measured before two later changes and not again since: a line
+  that one reading calls off-script and the other an earlier take is now marked instead of cut,
+  and the review no longer deletes lines that were kept for you to decide.
 - **A short list to check instead of the whole edit**: every line the line check cut or marked
   has a marker in the Premiere sequence and an entry at the top of the cut list.
 - **No residue / no clicks**: deleted segments are removed entirely, including their
@@ -209,14 +211,22 @@ is loaded **offline**.
     cut, or that a reading lists as unsure, stays in the edit and is marked. A missing sentence is
     hard to notice in the finished video and a leftover one is easy to hear, so in doubt the line
     stays.
-  - The web form decides what happens to the lines every reading would cut:
-    - **Cut off-script remarks, mark earlier takes** (default). Which of two takes to keep is a
-      matter of taste, and it is where the model was wrong in the measurement above.
-    - **Cut both**. An earlier take is cut only if the line that replaces it stays, so the takes
-      of one passage are never all cut.
-    - **Only mark them**. Nothing is cut.
-    - **Off**. The edit is the same as before the line check existed.
-  - The LLM review cannot restore a line cut here.
+  - A line counts as off-script only when every reading that names it calls it off-script. If one
+    reading calls it off-script and another calls it an earlier take, it counts as an earlier take.
+  - The web form decides what happens to the lines every reading would cut (`--take-mode` on the
+    command line):
+    - **Cut off-script remarks, mark earlier takes** (`cut_off`, default). Which of two takes to
+      keep is a matter of taste, and it is where the model was wrong in the measurement above.
+    - **Cut both** (`cut_both`). An earlier take is cut only if the line that replaces it stays,
+      so the takes of one passage are never all cut.
+    - **Only mark them** (`mark`). Nothing is cut.
+    - **Off** (`off`). The edit is the same as before the line check existed.
+    - The old value `cut` meant "cut both" and is no longer accepted, so a script that still
+      passes it stops with an error instead of quietly getting a different edit.
+  - The LLM review cannot restore a line cut here, and it cannot delete a line kept for you to
+    decide: it sees those lines marked and is told to leave them alone. Words the review adds in
+    the middle of a marked passage (a word only heard in the edit, or one it restores) become
+    part of that passage.
 - **Saved LLM replies**: a reply that passed the checks is saved in `.work\llm_cache\`, keyed by
   the API URL, the model, the request settings and the full request text. Running the same file
   again with the same settings reuses the replies, so the result is the same. Delete the folder to
@@ -285,8 +295,9 @@ Then open **http://127.0.0.1:7861**.
   - **`Check: earlier take`** spans a passage that both readings would cut and that was kept for
     you to decide. Its comment holds the text. The speaker says the same thing again shortly
     after, so keep whichever take you prefer.
-  - **`Check: …?`** with a question mark spans a passage that only one reading named, or that the
-    model was unsure about. These are right less often.
+  - **`Check: …?`** with a question mark spans a passage the line check is less sure about: only
+    one reading named it, the model said it was unsure, or it is an earlier take whose later
+    version was itself cut. These are right less often.
   - A marked passage is a clip of its own, with the Mango label colour, so you can select it and
     ripple-delete it. Its edges sit in the middle of the pauses around it. If you renamed
     Premiere's label colours, the clip keeps the default colour and only the marker shows it.

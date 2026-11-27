@@ -155,6 +155,16 @@ class JudgeLinesTest(_Patched):
         self.assertEqual(cut, {10: "off"})
         self.assertEqual(flag, {9: "retake"})
 
+    def test_a_line_one_reading_calls_an_earlier_take_is_not_cut_as_off_script(self):
+        # 第 5 行：第一遍说是画外话，第二遍说是第 7 行的前一版
+        def answers(reading, judged):
+            return {"off_script": [5] if reading == 0 and 5 in judged else [],
+                    "earlier_take": [[5, 7]] if reading == 1 and 5 in judged else []}
+
+        cut, flag, _, _ = self._run(answers)
+        self.assertEqual((cut, flag), ({5: "retake"}, {}))
+        self.assertEqual(dedup._apply_take_mode({0: "retake"}, {}, dedup.TAKE_MODE_DEFAULT), ({}, {0: "sure_retake"}))
+
     def test_replacement_must_be_a_later_line_that_was_shown(self):
         def answers(reading, judged):
             return {"off_script": [], "earlier_take": [[n, 0] for n in judged if n == 5] + [[n, 11] for n in judged if n == 2]}
@@ -261,10 +271,12 @@ class CheckPointsTest(_Patched):
         self.assertIn("  4  DEL  uh", rows)
 
     def test_take_mode_decides_what_is_cut(self):
+        self.assertEqual(dedup.TAKE_MODE_DEFAULT, "cut_off")
+        self.assertNotIn("cut", dedup.TAKE_MODES)  # 以前的 "cut" 是两类都剪：旧的值要被拒绝，不能悄悄换成另一种剪法
         cut, flag = {1: "off", 2: "off", 5: "retake"}, {8: "unsure", 9: "retake"}
-        self.assertEqual(dedup._apply_take_mode(cut, flag, "cut"),
+        self.assertEqual(dedup._apply_take_mode(cut, flag, "cut_off"),
                          ({1: "off", 2: "off"}, {8: "unsure", 9: "retake", 5: "sure_retake"}))
-        self.assertEqual(dedup._apply_take_mode(cut, flag, "cut_takes"), (cut, flag))
+        self.assertEqual(dedup._apply_take_mode(cut, flag, "cut_both"), (cut, flag))
         self.assertEqual(dedup._apply_take_mode(cut, flag, "mark"),
                          ({}, {8: "unsure", 9: "retake", 1: "sure_off", 2: "sure_off", 5: "sure_retake"}))
         self.assertEqual((cut, flag), ({1: "off", 2: "off", 5: "retake"}, {8: "unsure", 9: "retake"}))
@@ -272,7 +284,8 @@ class CheckPointsTest(_Patched):
     def test_default_mode_marks_an_agreed_earlier_take_without_a_question_mark(self):
         words = _words(("Keep", 0, .4), ("this.", .5, .9), ("Oh", 2, 2.2), ("no.", 2.3, 2.6), ("First", 3, 3.3),
                        ("try.", 3.4, 3.7), ("Maybe", 3.8, 4.1), ("this.", 4.2, 4.5), ("Second", 6, 6.3), ("try.", 6.4, 6.8))
-        takes, flags = dedup._apply_take_mode({2: "off", 3: "off", 4: "retake", 5: "retake"}, {6: "retake", 7: "retake"}, "cut")
+        takes, flags = dedup._apply_take_mode({2: "off", 3: "off", 4: "retake", 5: "retake"}, {6: "retake", 7: "retake"},
+                                              "cut_off")
         tokens = dedup._edit_tokens(words, set(), set(), takes, flags)
         self.assertEqual([t["cut"] for t in tokens], [None, None, "off", "off"] + [None] * 6)
         points = dedup._check_points(tokens)
@@ -292,6 +305,64 @@ class CheckPointsTest(_Patched):
         self.assertIn("kept: earlier take? ", text)
         for marked in ("[=Oh no.=]", "[?First try.?]", "[?Maybe this.?]"):
             self.assertIn(marked, text)
+
+    def test_summary_names_only_the_kinds_that_are_there(self):
+        def _point(kind, why):
+            return {"kind": kind, "why": why, "start": 0.0, "end": 1.0, "text": "x"}
+
+        takes = "earlier takes of something said again later"
+        self.assertIn("cut 2 passages (%s)." % takes,  # "cut both"，只剪了前一版
+                      dedup._line_check_summary([_point("cut", "earlier take"), _point("cut", "earlier take")]))
+        self.assertIn("would cut (off-script remarks).",  # "only mark"，只有画外话
+                      dedup._line_check_summary([_point("flag", "off-script")]))
+        self.assertIn("cut 2 passages (off-script remarks and %s)" % takes,
+                      dedup._line_check_summary([_point("cut", "off-script"), _point("cut", "earlier take")]))
+        self.assertIn("cut 1 passage (off-script remarks and %s)" % takes,
+                      dedup._line_check_summary([_point("cut", "off-script and earlier take")]))
+
+    def _review_tokens(self):
+        """"First try." 是留给人决定的前一版，后面 "Second try." 又说了一遍。"""
+        words = _words(("Keep", 0, .4), ("this.", .5, .9), ("First", 2, 2.3), ("try.", 2.4, 2.7),
+                       ("Second", 4, 4.3), ("try.", 4.4, 4.8))
+        takes, flags = dedup._apply_take_mode({2: "retake", 3: "retake"}, {}, "cut_off")
+        return dedup._edit_tokens(words, set(), set(), takes, flags)
+
+    def test_review_shows_and_keeps_the_marked_take(self):
+        tokens = self._review_tokens()
+        rows = dedup._win_lines(tokens, 0, len(tokens), " ", dedup._cut_indices(tokens))
+        self.assertIn("  2  CHECK  First", rows)
+        self.assertTrue(any("[?First try.?]" in row for row in rows))
+        self.assertIn("CHECK", dedup._review_prompts("en")[0])
+        self.assertIn("CHECK", dedup._review_prompts("zh")[0])
+
+        class LLM:  # 照「重说的只留最后一版」删掉前一版，再删一个普通的词
+            def complete(self, messages, timeout=None):
+                return '{"restore":[],"delete":[2,3,5]}'
+
+        restored, added, failures, _ = dedup.llm_review_cuts(tokens, LLM(), dedup._cut_indices(tokens), set())
+        self.assertEqual((restored, added, failures), (set(), {5}, []))
+
+    def test_words_added_by_the_review_join_the_marked_passage_around_them(self):
+        words = _words(("Keep", 0, .4), ("this.", .5, .9), ("First", 2, 2.3), ("uh-", 2.4, 2.5), ("the", 2.6, 2.8),
+                       ("try.", 2.9, 3.2), ("Second", 4, 4.3), ("try.", 4.4, 4.8), ("Bye.", 6, 6.4))
+        # 第一轮删了第 3 个词，"First" 和 "the try." 是两行，两遍都认定是前一版
+        tokens = dedup._edit_tokens(words, {3}, set(), {}, {2: "sure_retake", 4: "sure_retake", 5: "sure_retake"})
+        tokens[3].update(cut=None, restored=True)  # 复核恢复了它
+        tokens.insert(8, {"word": "so", "start": 5.0, "end": 5.2, "cut": None, "heard": True})  # 两个普通保留词之间听到的
+        dedup._spread_flags(tokens)
+        self.assertEqual([t.get("flag") for t in tokens],
+                         [None, None] + ["sure_retake"] * 4 + [None] * 4)
+        points = dedup._check_points(tokens)
+        self.assertEqual([(p["kind"], p["why"], p["text"]) for p in points],
+                         [("flag", "earlier take", "First uh- the try.")])
+
+    def test_spreading_stops_at_a_cut_line_and_at_a_different_certainty(self):
+        tokens = [{"word": w, "start": float(n), "end": n + .5, "cut": cut, **extra}
+                  for n, (w, cut, extra) in enumerate([
+                      ("a", None, {"flag": "sure_retake"}), ("b", None, {"heard": True}), ("c", "off", {}),
+                      ("d", None, {"flag": "sure_retake"}), ("e", None, {"restored": True}), ("f", None, {"flag": "retake"})])]
+        dedup._spread_flags(tokens)
+        self.assertEqual([t.get("flag") for t in tokens], ["sure_retake", None, None, "sure_retake", None, "retake"])
 
     def test_edit_record_round_trip(self):
         tokens = self._tokens()

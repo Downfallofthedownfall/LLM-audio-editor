@@ -20,7 +20,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("HF_HOME", os.path.join(_HERE, ".hf-cache"))
 os.environ.setdefault("XDG_CACHE_HOME", os.path.join(_HERE, ".hf-cache"))
 
-from dedup import dedup_audio, new_job_dir, output_extension, WORK_DIR, REVIEW_PASSES, TAKE_MODES
+from dedup import dedup_audio, new_job_dir, output_extension, WORK_DIR, REVIEW_PASSES, TAKE_MODES, TAKE_MODE_DEFAULT
 
 app = Flask(__name__)
 HOST, PORT = "127.0.0.1", 7861
@@ -155,8 +155,8 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
    <div><label>Silence gap (seconds, larger = keep more pauses, cut less)</label><input name="keep_gap" type="number" value="0.8" step="0.1" min="0.1" max="3"></div>
  </div>
  <label>Line check: off-script remarks and earlier takes of something said again later</label><select name="take_mode">
-   <option value="cut" selected>Cut off-script remarks, mark earlier takes for you to decide (default)</option>
-   <option value="cut_takes">Cut both: off-script remarks and earlier takes</option>
+   <option value="cut_off" selected>Cut off-script remarks, mark earlier takes for you to decide (default)</option>
+   <option value="cut_both">Cut both: off-script remarks and earlier takes</option>
    <option value="mark">Only mark them, cut nothing</option>
    <option value="off">Off (only remove mis-speaks)</option>
  </select>
@@ -252,7 +252,11 @@ document.getElementById('f').addEventListener('submit', async (ev) => {
 const SAVED_FIELDS = ['api_url','model','api_mode','language','whisper','keep_gap','take_mode','review_passes','out_format','out_bitrate'];
 const form = document.getElementById('f');
 const saved = JSON.parse(localStorage.getItem('settings') || '{}');
-for (const k of SAVED_FIELDS) { if (saved[k]) form.elements[k].value = saved[k]; }
+for (const k of SAVED_FIELDS) {
+  const el = form.elements[k];
+  // 存下的值已经不是下拉框的选项（选项改过名）时不填：填了下拉框就变成空的，提交时这一项也是空的
+  if (saved[k] && !(el.tagName === 'SELECT' && ![...el.options].some((o) => o.value === saved[k]))) el.value = saved[k];
+}
 form.addEventListener('submit', () => localStorage.setItem('settings',
   JSON.stringify(Object.fromEntries(SAVED_FIELDS.map((k) => [k, form.elements[k].value])))));
 </script>
@@ -301,9 +305,9 @@ def dedup():
         review_passes = REVIEW_PASSES
     if review_passes not in (1, 2, 3):
         review_passes = REVIEW_PASSES
-    take_mode = request.form.get("take_mode", "cut")
+    take_mode = request.form.get("take_mode", TAKE_MODE_DEFAULT)
     if take_mode not in TAKE_MODES:
-        take_mode = "cut"
+        take_mode = TAKE_MODE_DEFAULT
 
     if api_mode not in ("auto", "chat", "responses"):
         api_mode = "auto"
